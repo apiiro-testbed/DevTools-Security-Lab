@@ -48,11 +48,23 @@ def scan_directory(root: str) -> list[dict]:
     return all_findings
 
 
+# Bounds on JSON-RPC framing to prevent unbounded reads from untrusted stdin.
+# CWE-606: cap header line length and the number of headers we will consume
+# before treating the stream as malformed.
+_MAX_HEADER_LINE_BYTES = 8 * 1024  # 8 KiB per header line
+_MAX_HEADER_LINES = 32             # generous upper bound for legitimate MCP framing
+_MAX_CONTENT_BYTES = 10 * 1024 * 1024  # 10 MiB total JSON-RPC payload cap
+
+
 def read_jsonrpc():
-    header = sys.stdin.readline()
+    header = sys.stdin.readline(_MAX_HEADER_LINE_BYTES)
+    header_count = 0
     while header.strip():
-        header = sys.stdin.readline()
-    content = sys.stdin.readline()
+        header_count += 1
+        if header_count > _MAX_HEADER_LINES:
+            raise ValueError("JSON-RPC header section exceeds maximum allowed lines")
+        header = sys.stdin.readline(_MAX_HEADER_LINE_BYTES)
+    content = sys.stdin.readline(_MAX_CONTENT_BYTES)
     return json.loads(content) if content.strip() else None
 
 
@@ -142,6 +154,12 @@ def main():
             response = handle_request(request)
             write_jsonrpc(response)
         except (EOFError, KeyboardInterrupt):
+            break
+        except ValueError as exc:
+            # Malformed JSON-RPC framing (e.g. too many headers or invalid JSON).
+            # The stream is likely desynchronized, so stop rather than risk a
+            # tight error loop on attacker-controlled input.
+            sys.stderr.write(f"[secret-scanner] Malformed request, terminating: {exc}\n")
             break
 
 
